@@ -10,6 +10,20 @@ import { env } from "./config/env";
 async function main(): Promise<void> {
   const app = await buildApp();
 
+  // Make the effective policy visible at boot. Origins and proxy addresses are not
+  // secret; the signing key is never logged — only the boolean saying whether it was
+  // generated. `trustedProxies: []` means forwarded headers are ignored entirely.
+  app.log.info(
+    {
+      corsOrigins: env.corsOrigins,
+      corsEnabled: env.corsOrigins.length > 0,
+      trustedProxies: env.trustProxy === false ? [] : env.trustProxy,
+      forwardedHeadersTrusted: env.trustProxy !== false,
+      ephemeralAccessTokenSecret: env.ephemeralAccessTokenSecret,
+    },
+    "effective CORS, proxy-trust and token-signing configuration",
+  );
+
   try {
     await app.listen({ host: env.host, port: env.port });
   } catch (error) {

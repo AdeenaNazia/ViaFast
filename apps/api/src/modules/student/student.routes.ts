@@ -8,9 +8,14 @@
 //   `authenticate`       → valid bearer JWT AND the user is still ACTIVE (§1.3).
 //   `requireRole(STUDENT)`→ coarse role permission (domain-model §1.2: the
 //                          Student surface belongs to STUDENT). 403 otherwise.
-//   `requireStudentContext`→ resource scope. A STUDENT-role account with no
-//                          StudentProfile row gets 403, because there is nothing
-//                          to scope a query to.
+//   `requireStudentContext`→ resource scope + enrollment eligibility. A STUDENT-role
+//                          account with no StudentProfile row gets 403, because
+//                          there is nothing to scope a query to; a Student whose
+//                          `enrollmentStatus` is not `ACTIVE` also gets 403, because
+//                          every route below returns active transport information.
+//                          Doing it here (not per handler) is what makes the
+//                          enrollment rule unbypassable, including via the
+//                          `/me/trips` alias.
 // There is deliberately NO admin bypass here: the contract routes admin and
 // parent access to student data through separate `/admin/*` and
 // `/me/children/{studentId}/ride` endpoints, which are out of this phase's scope.

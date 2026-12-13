@@ -423,7 +423,7 @@ describe("provisioned development Student", () => {
     expect(item).toBeDefined();
     expect(item.read).toBe(false);
     expect(item.type).toBe("INFO");
-    expect(Object.keys(item.refs).sort()).toEqual(["routeId", "studentId", "tripId"]);
+    expect(Object.keys(item.refs).sort()).toEqual(["routeId", "studentId", "tripId", "vehicleId"]);
     expect(item.refs.studentId).toBe(F.studentProfileId);
   });
 

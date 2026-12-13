@@ -35,6 +35,10 @@ export default defineConfig({
       ACCESS_TOKEN_SECRET: "test-only-access-secret-not-for-production-000000",
       ACCESS_TOKEN_TTL: "15m",
       REFRESH_TOKEN_TTL: "30d",
+      // Deterministic, non-production allowlist so the CORS tests can assert that an
+      // exactly-listed origin is reflected and any other origin is not. Requests
+      // without an Origin header are unaffected, so the other suites are unchanged.
+      CORS_ALLOWED_ORIGINS: "http://localhost:5173",
       // Low, deterministic limit so scenario 12 can trigger 429 quickly. Each test
       // uses a unique source IP, so functional tests never trip it.
       AUTH_RATE_LIMIT_MAX: "5",

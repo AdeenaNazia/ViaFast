@@ -4,8 +4,9 @@
 //     status/role from the DB (a valid token proves identity, not access — §1.3).
 //   • `requireRole` — coarse role-permission gate (domain-model §1.2 static map).
 //   • Resource-scope helpers — reusable patterns for FUTURE transport endpoints
-//     (student self, guardian→linked child w/ canTrack, driver→assigned trip,
-//     admin). Sensitive existence is masked with 404, never 403 (§1.4).
+//     (student self, guardian→linked child; canTrack gates tracking only and is
+//     checked in the guardian module, driver→assigned trip, admin). Sensitive
+//     existence is masked with 404, never 403 (§1.4).
 // Staff passengers are never treated as students (ADR-022).
 // ─────────────────────────────────────────────────────────────────────────────
 import type { FastifyRequest } from "fastify";
@@ -81,9 +82,11 @@ export async function resolveCallerProfileIds(
 }
 
 /**
- * STUDENT → own profile only. PARENT → a StudentGuardian link with canTrack=true.
- * ADMIN → any. DRIVER/STAFF → no student access by default. Used to gate future
- * student-scoped endpoints; returns false rather than throwing so callers decide.
+ * STUDENT → own profile only. PARENT → a `StudentGuardian` link (guardianship).
+ * `canTrack` is NOT checked here: it gates live tracking only, enforced separately
+ * by `requireChildTrackingPermission` in the guardian module. ADMIN → any.
+ * DRIVER/STAFF → no student access by default. Used to gate future student-scoped
+ * endpoints; returns false rather than throwing so callers decide.
  */
 export async function canAccessStudent(
   prisma: PrismaClient,
@@ -96,7 +99,7 @@ export async function canAccessStudent(
   if (user.primaryRole === Roles.PARENT) {
     if (!ids.guardianProfileId) return false;
     const link = await prisma.studentGuardian.findFirst({
-      where: { studentId, guardianId: ids.guardianProfileId, canTrack: true },
+      where: { studentId, guardianId: ids.guardianProfileId },
       select: { id: true },
     });
     return link !== null;

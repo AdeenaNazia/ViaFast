@@ -9,6 +9,14 @@
 // else's ride, history or notifications. Every Prisma query below is scoped by that
 // server-resolved id.
 //
+// ENROLLMENT ELIGIBILITY (api-contract §2 layer 2, domain-model §2.1). Being the
+// owner of a `StudentProfile` is necessary but not sufficient: only a Student whose
+// `enrollmentStatus` is `ACTIVE` — "riding in the current term" — may see active
+// transport information. `requireStudentContext` enforces this for every route in
+// the module, and `GET /me` uses the same predicate to decide whether to attach
+// `activeAssignment`. See `TRANSPORT_ELIGIBLE_ENROLLMENT` for why it is an
+// allowlist of one value rather than a deny-list of two.
+//
 // HONESTY (ADR-007/ADR-009). Nothing is fabricated: an absent assignment is
 // `assignment: null`, an absent trip is `null`, and `tracking` is always `null`
 // because no TrackingProvider/ingestion service exists in this phase. Position,
@@ -18,11 +26,11 @@
 import type { Prisma, PrismaClient } from "../../../generated/prisma/client";
 import {
   AssignmentStatus,
+  EnrollmentStatus,
   RiderType,
   TripDirection,
   TripStatus,
   type BoardingEventType,
-  type EnrollmentStatus,
   type NotificationType,
   type Severity,
   type VehicleType,
@@ -43,6 +51,39 @@ import type { NotificationsQuery, RideHistoryQuery } from "./student.schemas";
 /** Thrown for a STUDENT-role account that has no `StudentProfile` row. */
 const NO_STUDENT_PROFILE = "Your account is not linked to a student record.";
 
+/**
+ * Thrown when the caller's `StudentProfile.enrollmentStatus` is not transport-
+ * eligible. Deliberately vague: it must not reveal WHICH status the account has,
+ * because that is a detail of the student's administrative record and the caller
+ * can already read their own `enrollmentStatus` from `GET /me`.
+ */
+const INELIGIBLE_ENROLLMENT = "Your account is not currently eligible for transport services.";
+
+/**
+ * Enrollment statuses that entitle a Student to ACTIVE transport information
+ * (api-contract §2 layer 2, domain-model §2.1). This is an allowlist of exactly one
+ * value on purpose:
+ *   • domain-model §2.1 defines `APPROVED` = "seat granted, NOT YET RIDING" and
+ *     `ACTIVE` = "riding in the current term", so `PENDING` and `APPROVED` are
+ *     not yet riders and `SUSPENDED`/`WITHDRAWN` are not riding any more.
+ *   • An allowlist fails CLOSED. Any value later added to the `EnrollmentStatus`
+ *     enum is ineligible until it is explicitly reasoned about here, which is how
+ *     "never silently treat unknown or invalid values as ACTIVE" is enforced
+ *     structurally rather than by remembering a deny-list.
+ */
+const TRANSPORT_ELIGIBLE_ENROLLMENT: ReadonlySet<EnrollmentStatus> = new Set([
+  EnrollmentStatus.ACTIVE,
+]);
+
+/**
+ * Single source of truth for "may this Student see active transport information".
+ * Also used by `GET /me` to decide whether to attach `activeAssignment`, so the
+ * identity endpoint and the transport endpoints can never disagree.
+ */
+export function isTransportEligible(enrollmentStatus: EnrollmentStatus): boolean {
+  return TRANSPORT_ELIGIBLE_ENROLLMENT.has(enrollmentStatus);
+}
+
 // ══════════════════════════════ STUDENT CONTEXT ══════════════════════════════
 
 export interface StudentContext {
@@ -55,7 +96,16 @@ export interface StudentContext {
 /**
  * Resolve the caller's OWN student profile from the authenticated user id.
  * This is the single entry point to the Student surface: if it returns, the rest
- * of the module can scope every query to `studentProfileId` without further checks.
+ * of the module can scope every query to `studentProfileId` without further
+ * checks, AND the caller is known to be transport-eligible.
+ *
+ * Two 403 gates, both evaluated from the server-resolved profile row:
+ *   1. no `StudentProfile` for this user → nothing to scope a query to;
+ *   2. `enrollmentStatus` not in `TRANSPORT_ELIGIBLE_ENROLLMENT` → the Student is
+ *      not riding, so no active transport context may be disclosed.
+ * Because every Student transport route calls this function before touching a
+ * read model, no individual handler can forget or bypass the enrollment check,
+ * and no request input can influence it.
  */
 export async function requireStudentContext(
   prisma: PrismaClient,
@@ -66,6 +116,9 @@ export async function requireStudentContext(
     select: { id: true, studentNumber: true, fullName: true, enrollmentStatus: true },
   });
   if (!profile) throw AppError.forbidden(NO_STUDENT_PROFILE);
+  if (!isTransportEligible(profile.enrollmentStatus)) {
+    throw AppError.forbidden(INELIGIBLE_ENROLLMENT);
+  }
   return {
     studentProfileId: profile.id,
     studentNumber: profile.studentNumber,
@@ -596,7 +649,7 @@ export interface NotificationItem {
   createdAt: Date;
   /** Per-user read state from `NotificationRead` (ADR-025), never a global flag. */
   read: boolean;
-  refs: { tripId: string | null; routeId: string | null; studentId: string | null };
+  refs: { tripId: string | null; routeId: string | null; vehicleId: string | null; studentId: string | null };
 }
 
 const NOTIFICATION_SELECT = {
@@ -608,8 +661,27 @@ const NOTIFICATION_SELECT = {
   createdAt: true,
   tripId: true,
   routeId: true,
+  vehicleId: true,
   studentId: true,
 } satisfies Prisma.NotificationSelect;
+
+/**
+ * Vehicles serving the caller's active route TODAY. `RideAssignment` carries no
+ * vehicle — `Trip.vehicleId` is the single source of truth for a run's vehicle
+ * (domain-model §4.2) — so a student's vehicle association is derived from the
+ * trips of their active route on the current service date.
+ */
+async function activeRouteVehicleIds(
+  prisma: PrismaClient,
+  routeId: string,
+  today: Date,
+): Promise<string[]> {
+  const trips = await prisma.trip.findMany({
+    where: { routeId, serviceDate: today },
+    select: { vehicleId: true },
+  });
+  return [...new Set(trips.map((trip) => trip.vehicleId).filter((id): id is string => id !== null))];
+}
 
 /**
  * Visibility under the canonical notification model (domain-model §7.2,
@@ -621,21 +693,20 @@ const NOTIFICATION_SELECT = {
  *  2. OWNERSHIP GATE — if `studentId` is set it must be the caller's own profile,
  *     so a notification individually addressed to another student is invisible.
  *  3. RELEVANCE GATE — a personally-addressed notification (studentId = caller)
- *     needs nothing else. Otherwise each transport ref must resolve to the route
- *     of the caller's ACTIVE assignment: a route-scoped or trip-scoped alert for
- *     another corridor is not theirs to see. With no active assignment, only
- *     untargeted broadcasts match.
+ *     needs nothing else. Otherwise each transport ref must resolve to the
+ *     caller's ACTIVE assignment: route/trip refs to its route, and `vehicleId`
+ *     to a vehicle serving that route today. With no active assignment (or no
+ *     vehicle on today's trips), only untargeted broadcasts match.
  *
- * The gates are combined with AND (narrowest reading). Realtime §6.6 phrases
- * delivery as "audience match OR authorized ref"; AND-composition is used here
- * because over-exposure is a privacy defect while under-exposure is a relevance
- * one, and the OR reading would leak role-targeted alerts (e.g. an
- * `audienceRole=PARENT` route alert) to every rider on that route.
+ * The gates are combined with AND (narrowest reading); realtime delivery must
+ * reuse this exact predicate, never a looser audience-OR-ref rule, because
+ * over-exposure is a privacy defect while under-exposure is a relevance one.
  */
 function notificationVisibilityWhere(
   user: AuthenticatedUser,
   studentProfileId: string,
   activeRouteId: string | null,
+  vehicleIds: readonly string[],
 ): Prisma.NotificationWhereInput {
   const routeScope: Prisma.NotificationWhereInput =
     activeRouteId === null
@@ -645,12 +716,16 @@ function notificationVisibilityWhere(
     activeRouteId === null
       ? { tripId: null }
       : { OR: [{ tripId: null }, { trip: { routeId: activeRouteId } }] };
+  const vehicleScope: Prisma.NotificationWhereInput =
+    vehicleIds.length === 0
+      ? { vehicleId: null }
+      : { OR: [{ vehicleId: null }, { vehicleId: { in: [...vehicleIds] } }] };
 
   return {
     AND: [
       { OR: [{ audienceRole: null }, { audienceRole: user.primaryRole }] },
       { OR: [{ studentId: null }, { studentId: studentProfileId }] },
-      { OR: [{ studentId: studentProfileId }, { AND: [routeScope, tripScope] }] },
+      { OR: [{ studentId: studentProfileId }, { AND: [routeScope, tripScope, vehicleScope] }] },
     ],
   };
 }
@@ -676,9 +751,11 @@ export async function listStudentNotifications(
   const limit = query.limit ?? DEFAULT_PAGE_LIMIT;
   const today = campusServiceDate();
   const activeRouteId = (await findActiveAssignmentRef(prisma, studentProfileId, today))?.routeId ?? null;
+  const vehicleIds =
+    activeRouteId === null ? [] : await activeRouteVehicleIds(prisma, activeRouteId, today);
 
   const filters: Prisma.NotificationWhereInput[] = [
-    notificationVisibilityWhere(user, studentProfileId, activeRouteId),
+    notificationVisibilityWhere(user, studentProfileId, activeRouteId, vehicleIds),
   ];
   if (query.cursor !== undefined) filters.push(notificationKeyset(query.cursor));
 
@@ -705,7 +782,7 @@ export async function listStudentNotifications(
     body: row.body,
     createdAt: row.createdAt,
     read: row.reads.length > 0,
-    refs: { tripId: row.tripId, routeId: row.routeId, studentId: row.studentId },
+    refs: { tripId: row.tripId, routeId: row.routeId, vehicleId: row.vehicleId, studentId: row.studentId },
   }));
 
   return { data, page };

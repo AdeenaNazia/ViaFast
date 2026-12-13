@@ -69,6 +69,8 @@ let stopA2Id: string;
 let stopA3Id: string;
 let stopB1Id: string;
 let vehicleId: string;
+let vehicleBId: string; // serves corridor B's run today
+let vehicleUnusedId: string; // assigned to no trip at all
 let driverProfileId: string;
 let assignmentAId: string;
 let assignmentBId: string;
@@ -86,6 +88,11 @@ let nUntargetedBroadcast: string; // A sees, unread
 let nForParents: string; // A must NOT see (role gate)
 let nForStudentB: string; // A must NOT see (ownership gate)
 let nOnOtherRoute: string; // A must NOT see (relevance gate)
+let nVehicleOnlyA: string; // A sees (vehicle serves A's route today); B must NOT
+let nVehicleOnlyB: string; // B sees; A must NOT (vehicle serves another corridor)
+let nVehicleUnused: string; // nobody sees (vehicle serves no trip today)
+let nVehicleRouteMismatch: string; // nobody sees (B's vehicle + A's route: both gates must hold)
+let nPersonalForeignVehicle: string; // A sees despite foreign vehicle ref (ownership bypass)
 
 const DRIVERS_PHONE = "+923001234567";
 const DRIVERS_LICENSE = `LIC-${runId}`;
@@ -234,6 +241,24 @@ beforeAll(async () => {
     })
   ).id;
 
+  vehicleBId = (
+    await app.prisma.vehicle.create({
+      data: {
+        id: fid("veh-b"), plateNumber: `PLT-B-${runId}`, vehicleType: VehicleType.BUS, seatCapacity: 40,
+      },
+      select: { id: true },
+    })
+  ).id;
+
+  vehicleUnusedId = (
+    await app.prisma.vehicle.create({
+      data: {
+        id: fid("veh-x"), plateNumber: `PLT-X-${runId}`, vehicleType: VehicleType.COASTER, seatCapacity: 22,
+      },
+      select: { id: true },
+    })
+  ).id;
+
   driverProfileId = (
     await app.prisma.driverProfile.create({
       data: {
@@ -287,7 +312,7 @@ beforeAll(async () => {
       },
       {
         id: fid("trip-b-today"), routeId: routeBId, serviceDate: TODAY, direction: TripDirection.INBOUND,
-        status: TripStatus.SCHEDULED, delayMinutes: 0,
+        vehicleId: vehicleBId, status: TripStatus.SCHEDULED, delayMinutes: 0,
         scheduledDepartureAt: new Date(TODAY.getTime() + 7 * 3_600_000),
         scheduledArrivalAt: new Date(TODAY.getTime() + 8 * 3_600_000),
       },
@@ -359,6 +384,16 @@ beforeAll(async () => {
       { ...base(fid("not-for-b"), "Bilal only"), audienceRole: UserRole.STUDENT, routeId: null, studentId: studentBProfileId, tripId: null, createdAt: new Date(Date.now() - 60_000) },
       // NOT visible to A: student-audience alert on a corridor A is not assigned to (relevance gate).
       { ...base(fid("not-other-route"), "Corridor B closure"), audienceRole: UserRole.STUDENT, routeId: routeBId, studentId: null, tripId: null, createdAt: new Date() },
+      // Vehicle-only alert on the vehicle serving A's route today: A sees it, B does not.
+      { ...base(fid("not-veh-a"), "Bus PLT maintenance"), audienceRole: null, routeId: null, studentId: null, tripId: null, vehicleId, createdAt: new Date(Date.now() - 6 * 60_000) },
+      // Vehicle-only alert on B's vehicle: B sees it, A does not.
+      { ...base(fid("not-veh-b"), "Corridor B bus swapped"), audienceRole: null, routeId: null, studentId: null, tripId: null, vehicleId: vehicleBId, createdAt: new Date(Date.now() - 7 * 60_000) },
+      // Vehicle-only alert on a vehicle serving no trip today: nobody sees it.
+      { ...base(fid("not-veh-x"), "Spare bus recall"), audienceRole: null, routeId: null, studentId: null, tripId: null, vehicleId: vehicleUnusedId, createdAt: new Date(Date.now() - 8 * 60_000) },
+      // B's vehicle AND A's route: relevance requires EVERY ref to match, so neither sees it.
+      { ...base(fid("not-veh-mismatch"), "Mixed-ref alert"), audienceRole: null, routeId: routeAId, studentId: null, tripId: null, vehicleId: vehicleBId, createdAt: new Date(Date.now() - 9 * 60_000) },
+      // Personally addressed to A with a foreign vehicle ref: ownership bypass still applies.
+      { ...base(fid("not-personal-veh"), "Your boarding reminder"), audienceRole: UserRole.STUDENT, routeId: null, studentId: studentAProfileId, tripId: null, vehicleId: vehicleBId, createdAt: new Date(Date.now() - 12 * 60_000) },
     ],
     select: { id: true },
   });
@@ -369,6 +404,11 @@ beforeAll(async () => {
   nForParents = fid("not-parents");
   nForStudentB = fid("not-for-b");
   nOnOtherRoute = fid("not-other-route");
+  nVehicleOnlyA = fid("not-veh-a");
+  nVehicleOnlyB = fid("not-veh-b");
+  nVehicleUnused = fid("not-veh-x");
+  nVehicleRouteMismatch = fid("not-veh-mismatch");
+  nPersonalForeignVehicle = fid("not-personal-veh");
 
   // Per-user read state (ADR-025): the SAME notification is read for A and unread
   // for B, and vice versa, proving `read` is per-viewer and never a global flag.
@@ -393,7 +433,7 @@ afterAll(async () => {
     await app.prisma.rideAssignment.deleteMany({ where: { id: { in: defined([assignmentAId, assignmentBId]) } } });
     await app.prisma.routeStop.deleteMany({ where: { routeId: { startsWith: `${runId}-` } } });
     await app.prisma.route.deleteMany({ where: { id: { in: defined([routeAId, routeBId]) } } });
-    await app.prisma.vehicle.deleteMany({ where: { id: { in: defined([vehicleId]) } } });
+    await app.prisma.vehicle.deleteMany({ where: { id: { in: defined([vehicleId, vehicleBId, vehicleUnusedId]) } } });
     await app.prisma.driverProfile.deleteMany({ where: { id: { in: defined([driverProfileId]) } } });
     await app.prisma.studentProfile.deleteMany({ where: { id: { startsWith: `${runId}-` } } });
     await app.prisma.term.deleteMany({ where: { id: { in: defined([termId]) } } });
@@ -706,23 +746,71 @@ describe("Phase 5 — Student transport API", () => {
     });
     expect(body.data[0]).toHaveProperty("createdAt");
     expect(body.data[0]).toHaveProperty("refs");
-    expect(Object.keys(body.data[0].refs).sort()).toEqual(["routeId", "studentId", "tripId"]);
+    expect(Object.keys(body.data[0].refs).sort()).toEqual(["routeId", "studentId", "tripId", "vehicleId"]);
   });
 
   it("7b. paginates notifications newest-first with an opaque cursor", async () => {
-    const page1 = (await get("/api/v1/me/notifications?limit=2", studentAToken)).json();
-    expect(page1.data).toHaveLength(2);
-    expect(page1.page.hasMore).toBe(true);
+    // A sees 5 notifications: route broadcast, personal, untargeted broadcast,
+    // vehicle-only on A's vehicle, personal-with-foreign-vehicle.
+    const seen: Array<{ id: string; createdAt: string }> = [];
+    let cursor: string | null = null;
+    let hasMore = true;
+    let pages = 0;
+    while (hasMore) {
+      const query = cursor === null ? "" : `&cursor=${encodeURIComponent(cursor)}`;
+      const res = await get(`/api/v1/me/notifications?limit=2${query}`, studentAToken);
+      const page = res.json() as {
+        data: Array<{ id: string; createdAt: string }>;
+        page: { nextCursor: string | null; hasMore: boolean };
+      };
+      expect(page.data.length).toBeGreaterThan(0);
+      expect(page.data.length).toBeLessThanOrEqual(2);
+      seen.push(...page.data);
+      cursor = page.page.nextCursor;
+      hasMore = page.page.hasMore;
+      pages += 1;
+      expect(pages).toBeLessThanOrEqual(3);
+    }
+    expect(pages).toBe(3);
+    expect(seen).toHaveLength(5);
 
-    const page2 = (await get(`/api/v1/me/notifications?limit=2&cursor=${encodeURIComponent(page1.page.nextCursor)}`, studentAToken)).json();
-    expect(page2.data).toHaveLength(1);
-    expect(page2.page.hasMore).toBe(false);
-
-    const combined = [...page1.data, ...page2.data].map((n: { id: string }) => n.id);
+    const combined = seen.map((n) => n.id);
     expect(combined).toHaveLength(new Set(combined).size);
     // Deterministic DESC ordering across the page boundary.
-    const stamps = [...page1.data, ...page2.data].map((n: { createdAt: string }) => Date.parse(n.createdAt));
+    const stamps = seen.map((n) => Date.parse(n.createdAt));
     expect(stamps).toEqual([...stamps].sort((a, b) => b - a));
+  });
+
+  // ── Scenario 7c: vehicle-scoped visibility (SEC-1 regression) ─────────────────
+  it("7c. shows vehicle-only notifications only to students whose active route runs that vehicle today", async () => {
+    const asA = (await get("/api/v1/me/notifications?limit=100", studentAToken)).json();
+    const aIds = asA.data.map((n: { id: string }) => n.id);
+    expect(aIds).toContain(nVehicleOnlyA); // vehicle serves A's route today
+    expect(aIds).not.toContain(nVehicleOnlyB); // another corridor's vehicle
+    expect(aIds).not.toContain(nVehicleUnused); // vehicle serves no trip today
+    expect(aIds).not.toContain(nVehicleRouteMismatch); // route matches but vehicle does not
+    // Ownership bypass preserved: personally addressed to A despite a foreign vehicle ref.
+    expect(aIds).toContain(nPersonalForeignVehicle);
+
+    const aVehicleNotif = (asA.data as Array<{ id: string; refs: { vehicleId: string | null } }>)
+      .find((n) => n.id === nVehicleOnlyA);
+    expect(aVehicleNotif!.refs.vehicleId).toBe(vehicleId);
+
+    const asB = (await get("/api/v1/me/notifications?limit=100", studentBToken)).json();
+    const bIds = asB.data.map((n: { id: string }) => n.id);
+    expect(bIds).toContain(nVehicleOnlyB); // vehicle serves B's route today
+    expect(bIds).not.toContain(nVehicleOnlyA);
+    expect(bIds).not.toContain(nVehicleUnused);
+    expect(bIds).not.toContain(nVehicleRouteMismatch); // vehicle matches but route does not
+    expect(bIds).not.toContain(nPersonalForeignVehicle); // addressed to A only
+
+    // C has no active assignment: no vehicle is associated, so every
+    // vehicle-scoped notification stays hidden.
+    const asC = (await get("/api/v1/me/notifications?limit=100", studentCToken)).json();
+    const cIds = asC.data.map((n: { id: string }) => n.id);
+    for (const id of [nVehicleOnlyA, nVehicleOnlyB, nVehicleUnused, nVehicleRouteMismatch, nPersonalForeignVehicle]) {
+      expect(cIds).not.toContain(id);
+    }
   });
 
   // ── Scenario 8: empty collections ───────────────────────────────────────────

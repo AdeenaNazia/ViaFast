@@ -13,6 +13,7 @@ import { healthRoutes } from "./modules/health/health.routes";
 import { authRoutes } from "./modules/auth/auth.routes";
 import { meRoutes } from "./modules/users/me.routes";
 import { studentRoutes } from "./modules/student/student.routes";
+import { guardianRoutes } from "./modules/guardian/guardian.routes";
 import { registerErrorHandling } from "./plugins/error-handler";
 import { prismaPlugin } from "./plugins/prisma";
 import { requestContextPlugin } from "./plugins/request-context";
@@ -24,6 +25,12 @@ const BODY_LIMIT_BYTES = 1_048_576; // 1 MiB — bounds JSON parse / Argon2 inpu
 export interface BuildAppOptions {
   /** Override the logger (tests pass `false` to stay silent). Defaults to env.LOG_LEVEL. */
   logger?: FastifyServerOptions["logger"];
+  /**
+   * Override the proxy trust boundary. Tests pass an explicit allowlist to exercise
+   * trusted-proxy resolution without mutating process.env. Defaults to env.TRUST_PROXY,
+   * which is `false` (direct connections) unless exact proxy addresses are configured.
+   */
+  trustProxy?: FastifyServerOptions["trustProxy"];
 }
 
 export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyInstance> {
@@ -32,8 +39,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     // (see request-context plugin) to avoid log injection.
     genReqId: () => `req_${randomUUID()}`,
     bodyLimit: BODY_LIMIT_BYTES,
-    // Conservative: do not trust X-Forwarded-* unless explicitly enabled by env.
-    trustProxy: env.trustProxy,
+    // Forwarded headers are ignored unless exact proxy addresses are configured.
+    // This is what makes the per-IP rate-limit identity unspoofable: with `false`,
+    // `req.ip` is the socket peer; with an allowlist, it is the right-most address
+    // that is NOT a trusted proxy. Never `true` (env.ts refuses it).
+    trustProxy: options.trustProxy ?? env.trustProxy,
     logger: options.logger ?? { level: env.logLevel },
   });
 
@@ -46,6 +56,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   await app.register(authRoutes, { prefix: API_PREFIX });
   await app.register(meRoutes, { prefix: API_PREFIX });
   await app.register(studentRoutes, { prefix: API_PREFIX });
+  await app.register(guardianRoutes, { prefix: API_PREFIX });
 
   return app;
 }

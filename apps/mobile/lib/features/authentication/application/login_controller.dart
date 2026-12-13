@@ -1,8 +1,12 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/api/api_client.dart';
+import '../data/auth_repository.dart';
+import 'session_controller.dart';
+
 enum LoginStatus { idle, loading, success, failure }
 
-/// Immutable UI state for the (simulated) sign-in flow.
+/// Immutable UI state for the sign-in flow.
 class LoginState {
   const LoginState({
     this.status = LoginStatus.idle,
@@ -21,9 +25,8 @@ class LoginState {
 
 final RegExp _emailPattern = RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$');
 
-/// The auth contract is not finalized yet, so the field accepts either an email
-/// or a username. These rules are UI-level convenience only — the authoritative
-/// validation will live on the backend once it exists.
+/// UI-level convenience only — the backend re-validates authoritatively.
+/// The API matches an email (case-insensitive) or an E.164 phone exactly.
 String? validateIdentifier(String value) {
   final trimmed = value.trim();
   if (trimmed.isEmpty) return 'Email or username is required';
@@ -41,9 +44,11 @@ String? validatePassword(String value) {
   return null;
 }
 
-/// Drives the login form. There is no backend yet: a valid submission simulates
-/// a round-trip and hands off to the development role preview. It never stores
-/// or transmits credentials.
+/// Drives the login form against the real `POST /auth/login`. On success the
+/// token pair is persisted to secure storage by the session controller and
+/// the router guards the student routes. This build serves the Student
+/// experience only; other roles are told so instead of being dropped into a
+/// dead preview.
 class LoginController extends Notifier<LoginState> {
   @override
   LoginState build() => const LoginState();
@@ -63,9 +68,38 @@ class LoginController extends Notifier<LoginState> {
     }
 
     state = const LoginState(status: LoginStatus.loading);
-    await Future<void>.delayed(const Duration(milliseconds: 600));
-    state = const LoginState(status: LoginStatus.success);
-    return true;
+    try {
+      final tokens = await ref
+          .read(authRepositoryProvider)
+          .login(identifier.trim(), password);
+      if (tokens.user.primaryRole != 'STUDENT') {
+        state = const LoginState(
+          status: LoginStatus.failure,
+          errorMessage:
+              'This app currently supports student accounts only. Sign in with a student account.',
+        );
+        return false;
+      }
+      await ref.read(sessionControllerProvider.notifier).signIn(tokens);
+      state = const LoginState(status: LoginStatus.success);
+      return true;
+    } on ApiException catch (error) {
+      state = LoginState(
+        status: LoginStatus.failure,
+        errorMessage: error.statusCode == 429
+            ? 'Too many sign-in attempts. Please wait a moment and try again.'
+            : error.statusCode == 0
+                ? error.message
+                : 'Sign-in failed. Check your credentials and try again.',
+      );
+      return false;
+    } catch (_) {
+      state = const LoginState(
+        status: LoginStatus.failure,
+        errorMessage: 'Sign-in failed. Please try again.',
+      );
+      return false;
+    }
   }
 
   void reset() => state = const LoginState();

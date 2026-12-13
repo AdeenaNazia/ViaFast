@@ -8,10 +8,12 @@ read API**, served from live PostgreSQL rows through Prisma.
 
 > **Scope — backend foundation, auth, and the Student surface ONLY.**
 > Implemented: `GET /health`, `POST /api/v1/auth/login`, `POST /api/v1/auth/refresh`,
-> `POST /api/v1/auth/logout`, `GET /api/v1/me`, and the Student endpoints
+> `POST /api/v1/auth/logout`, `GET /api/v1/me`, the Student endpoints
 > `GET /api/v1/me/ride`, `GET /api/v1/me/ride/history` (alias `GET /api/v1/me/trips`),
-> `GET /api/v1/me/notifications`.
-> Intentionally **NOT** here yet: Parent and Driver endpoints, route/vehicle/fee/
+> `GET /api/v1/me/notifications`, and the guardian authorization foundation
+> `GET /api/v1/me/children` (PARENT).
+> Intentionally **NOT** here yet: child-scoped Parent ride/history/fees endpoints,
+> admin guardian-link management, Driver endpoints, route/vehicle/fee/
 > incident administration, WebSockets, GPS-provider integration, push notifications,
 > and any Flutter/React client wiring. The React admin (`/src`) and the Flutter app
 > (`/apps/mobile`) are **untouched**.
@@ -62,10 +64,14 @@ has a ride *today*. `prisma/seed.ts` cannot supply one (every seeded `passwordHa
 NULL, and its trips are dated 2026-03-02), so use the dedicated synthetic fixture:
 
 ```bash
-# Put a password of your own in .env first (never commit it, never pass it as an argument):
-#   VIAFAST_DEV_STUDENT_PASSWORD="..."
-npm run provision:dev-student   # idempotent; dev databases only
+# Preferred: supply the fixture password for this command only (never commit it):
+VIAFAST_DEV_STUDENT_PASSWORD='your-local-only-password' npm run provision:dev-student
 ```
+
+The CLI also loads `apps/api/.env`, but do **not** leave `VIAFAST_DEV_STUDENT_PASSWORD`
+set there while running `npm test`: the test suite loads that file, and dev-provisioning
+test 19 asserts the variable is absent from the test process. The one-command form above
+avoids that conflict.
 
 That creates `dev.student@viafast.test` (student number `DEV-STU-0001`) with an ACTIVE
 assignment, today's inbound + return trips, one boarding event and one notification. See
@@ -90,7 +96,7 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/auth/login \
 |---|---|
 | `npm run dev` | `tsx watch src/server.ts` — dev server with reload. |
 | `npm start` | `tsx src/server.ts` — run once. |
-| `npm test` | `vitest run` — the full suite (49 tests) against an isolated **`viafast_test`** DB. |
+| `npm test` | `vitest run` — full suite (last verified: 135 tests) against an isolated **`viafast_test`** DB. |
 | `npm run test:watch` | `vitest` in watch mode. |
 | `npm run provision:dev-user` | Interactive, **development-only** user provisioning CLI. |
 | `npm run provision:dev-student` | Idempotent, **development-only** synthetic Student + current-day ride fixture. |
@@ -115,23 +121,123 @@ All settings are read from the environment, validated **at startup** by
 | `HOST` / `PORT` | – | `127.0.0.1` / `8080` | Bind least-privilege by default. |
 | `LOG_LEVEL` | – | `info` | pino level. |
 | `DATABASE_URL` | **yes** | – | `postgresql://…`. Never exposed via API/logs. |
-| `ACCESS_TOKEN_SECRET` | **prod** | *(ephemeral in dev/test)* | HS256 key, ≥32 chars, not a known placeholder. |
+| `ACCESS_TOKEN_SECRET` | **prod** | *(ephemeral in dev/test)* | HS256 key, **≥32 chars in every environment**; placeholders refused in prod; never falls back in prod. |
 | `ACCESS_TOKEN_TTL` | – | `15m` | Must be 60s–1h. |
 | `REFRESH_TOKEN_TTL` | – | `30d` | Must exceed access TTL; ≤90d. |
 | `TOKEN_ISSUER` / `TOKEN_AUDIENCE` | – | `viafast-api` / `viafast-clients` | Validated on every request. |
-| `CORS_ALLOWED_ORIGINS` | **prod** | *(empty → CORS off)* | Explicit allowlist; `*` forbidden. |
-| `TRUST_PROXY` | – | `false` | Enable only behind a known reverse proxy. |
-| `AUTH_RATE_LIMIT_MAX` / `_WINDOW` | – | `10` / `5m` | Strict limiter for login/refresh. |
-| `VIAFAST_DEV_STUDENT_PASSWORD` | *for `provision:dev-student`* | – | Read **only** by that script; the API never reads it. No default exists. |
+| `CORS_ALLOWED_ORIGINS` | **prod** | *(dev: loopback allowlist; test: off)* | Comma-separated **exact** origins; `*` forbidden in **every** environment; explicit `""` ⇒ CORS off. |
+| `TRUST_PROXY` | – | `false` | `false` = direct connections, forwarded headers ignored. Otherwise an allowlist of exact proxy IPs / CIDRs / named ranges. `true` and hop counts are **refused**. |
+| `AUTH_RATE_LIMIT_MAX` / `_WINDOW` | – | `10` / `5m` | Independent strict limiters for login and refresh, keyed by client IP. The global limit is fixed at 300/min; `/health` is exempt. |
+| `VIAFAST_DEV_STUDENT_PASSWORD` | *for `provision:dev-student`* | – | Read **only** by that script; the API never reads it. No default exists. Keep it unset while running tests. |
+| `LOCATION_RETENTION_DAYS` | – | *(example: `90`)* | **Inert:** present in `.env.example` but absent from the runtime env schema; no retention job exists. |
 
-**Secrets.** In production a missing/weak `ACCESS_TOKEN_SECRET` or an empty/wildcard
-CORS list aborts startup. In dev/test, a missing secret generates an **ephemeral random**
-key (warned, never printed) so tokens simply don't survive a restart — there is **no**
-hard-coded fallback secret. Generate one with:
+**Secrets.** In production a missing, blank, too-short or known-placeholder
+`ACCESS_TOKEN_SECRET` aborts startup — production **never** falls back to a generated key.
+The **32-character (256-bit) minimum is enforced in every environment**, because a shorter
+key cannot sign HS256 at all and failing at startup is clearer than an opaque error on the
+first login. In dev/test an *unset* secret generates an **ephemeral random** key (warned,
+never printed) so tokens simply don't survive a restart — there is **no** hard-coded
+fallback secret. Setting the variable to `""` or whitespace is refused as a configuration
+mistake; remove the line entirely to opt into the ephemeral fallback. Surrounding
+whitespace is trimmed so a stray newline cannot silently change the key material.
+
+The same validated key signs **and** verifies every access token. Startup errors report
+only the offending *length*, never the value, and the key is never logged or returned by
+the API. Generate one with:
 
 ```bash
 node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
 ```
+
+That prints to your terminal only — paste it into your local `.env` (git-ignored). Never
+commit it, paste it into a ticket, or log it, and use a different key per environment.
+Rotating the key invalidates outstanding access tokens; clients recover through
+`/auth/refresh`, whose opaque refresh tokens are not signed with this key.
+
+**CORS.** `CORS_ALLOWED_ORIGINS` is a comma-separated list of **exact** origins in
+`scheme://host[:port]` form. Entries are compared byte-for-byte with the browser's `Origin`
+header, so a trailing slash, path, query, fragment, embedded credentials, non-HTTP scheme,
+internal whitespace or glob (`https://*.example.edu`) is **rejected at startup** instead of
+silently never matching. `*` is refused in **every** environment, not just production:
+`@fastify/cors` collapses an allowlist array containing `*` into the literal string `*`,
+which it then returns for *any* request origin — a dev wildcard would be a fully permissive
+policy, not a convenience.
+
+| `CORS_ALLOWED_ORIGINS` | `development` | `test` | `production` |
+|---|---|---|---|
+| unset | loopback allowlist (below) | disabled | **startup aborts** |
+| `""` (explicit) | disabled | disabled | **startup aborts** |
+| explicit list | that list | that list | that list, ≥1 origin required |
+
+The development default is `http://localhost:3000`, `http://127.0.0.1:3000`,
+`http://localhost:5173`, `http://127.0.0.1:5173` — the React app's `vite --port=3000` plus
+Vite's own default port, in both hostname spellings (a browser treats `localhost` and
+`127.0.0.1` as *different* origins). It is a narrow explicit allowlist, not a permissive
+fallback, and production never uses it.
+
+Credentialed CORS is **off** (`credentials: false`): authentication travels in an
+`Authorization: Bearer` header and the refresh token in a JSON body, so no cookie, HTTP-auth
+or TLS-client-certificate channel needs `Access-Control-Allow-Credentials`. `authorization`
+remains in `allowedHeaders`, so bearer requests still pass preflight. An empty allowlist
+sets `origin: false`, which disables CORS *and* preflight rather than falling back to `*`.
+The policy is built by the pure, exported `buildCorsOptions()` in
+[`src/plugins/security.ts`](./src/plugins/security.ts) and logged once at startup — the
+origins and whether the signing key is ephemeral, never the key itself.
+
+**Proxy trust and client IP.** `@fastify/rate-limit`'s default key generator is
+`normalizeIP(req.ip)`, so **whatever Fastify resolves as `req.ip` *is* the rate-limit
+identity**. `TRUST_PROXY` is the trust boundary for that resolution:
+
+| `TRUST_PROXY` | Forwarded headers | `req.ip` resolves to |
+|---|---|---|
+| `false` *(default)* | **ignored entirely** | the socket peer |
+| exact IPs / CIDRs / named ranges | believed **only from those peers** | the right-most **untrusted** address in `X-Forwarded-For` |
+| `true` | — | **startup aborts** |
+| a hop count (`1`, `2`, …) | — | **startup aborts** |
+
+`true` is refused because Fastify maps it to "trust every peer", which makes `req.ip` the
+*left-most* `X-Forwarded-For` entry — i.e. entirely client-chosen. Any caller could then
+mint a fresh identity per request and the 10-per-5-minute credential-route IP limit would be
+worthless. Hop counts are refused for the same reason: they cannot verify the immediate
+peer, so a directly-connected client can supply enough hops to spoof its address.
+
+Accepted allowlist entries are exact IPv4/IPv6 addresses, CIDR ranges (prefix `1..32` for
+IPv4, `1..128` for IPv6), and `@fastify/proxy-addr`'s named ranges `loopback`
+(`127.0.0.1/8`, `::1/128`), `linklocal`, `uniquelocal` (`10/8`, `172.16/12`, `192.168/16`,
+`fc00::/7`). Names are case-normalised because the library matches them case-sensitively.
+Hostnames, wildcards, `/0` (which would trust everything) and netmask notation are refused
+at startup. The boundary is parsed by the pure, exported `parseTrustedProxies()` in
+[`src/config/env.ts`](./src/config/env.ts).
+
+Resolution walks outward from the socket peer and **stops at the first untrusted address**,
+so a client that prepends a fake entry (`X-Forwarded-For: fake, real`) is still identified
+as `real`. Only `X-Forwarded-For` participates in IP resolution; `X-Real-IP`, `X-Client-IP`,
+`Forwarded`, `X-Forwarded` and `CF-Connecting-IP` are never read. `X-Forwarded-Host` and
+`X-Forwarded-Proto` are likewise believed only from a trusted peer.
+
+**Current deployment: no proxy.** Nothing in this repository runs a reverse proxy — the
+only compose file is the legacy `backend/docker-compose.yml`, which defines just Postgres.
+`apps/api` is started directly (`tsx src/server.ts`) and binds `127.0.0.1:8080`. The
+default `TRUST_PROXY="false"` is therefore the *correct* configuration today, not a
+placeholder: it keeps the identity unspoofable and needs no infrastructure that does not
+exist.
+
+**If a proxy is added later**, three things are required, and the API cannot enforce them:
+
+1. Set `TRUST_PROXY` to the proxy's exact address(es) — e.g. `127.0.0.1` for a same-host
+   nginx, or the proxy subnet. Never `true`.
+2. The proxy must **overwrite** any client-supplied `X-Forwarded-For` rather than append to
+   it (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`, *not*
+   `$proxy_add_x_forwarded_for`). Appending lets a client prepend entries; resolution still
+   picks the right-most untrusted address, but overwriting removes the ambiguity entirely.
+3. The API must **not be directly reachable** by clients — bind it to loopback or a private
+   interface and firewall the port. If a client can bypass the proxy and connect directly,
+   its socket peer is untrusted and forwarded headers are ignored, which is safe but means
+   that client is identified by its own address.
+
+With no proxy configured, all clients behind one *do* share a single bucket (the proxy's
+address). That is the honest trade-off of the secure default: it over-limits rather than
+allowing spoofing. Configuring the allowlist is what separates clients again.
 
 ---
 
@@ -158,7 +264,8 @@ apps/api/
 │     └─ health/             # health.routes
 ├─ scripts/provision-dev-user.ts
 ├─ scripts/provision-dev-student.ts
-├─ test/                     # global-setup.ts (creates+migrates viafast_test), auth.test.ts, student.test.ts, dev-provisioning.test.ts
+├─ test/                     # global setup + auth, Student, dev-provisioning,
+│                            #   enrollment-gate, config, and proxy-trust suites
 ├─ vitest.config.ts
 ├─ prisma/                   # schema.prisma, seed.ts, migrations/
 └─ generated/prisma/         # generated client (git-ignored)
@@ -177,12 +284,13 @@ request-id → security → error handling → routes.
 | `GET /health` | public | Liveness (`status:"ok"`) + DB readiness (`database:"up"\|"down"`). Rate-limit exempt. No internals. |
 | `POST /api/v1/auth/login` | public | `{identifier,password}` → 200 token pair, or **generic** 401. Strictly rate-limited. |
 | `POST /api/v1/auth/refresh` | public | `{refreshToken}` → 200 rotated pair; 401 on expired/revoked/reused. Strictly rate-limited. |
-| `POST /api/v1/auth/logout` | bearer | Optional `{refreshToken}` → revoke that family; absent → revoke all of the caller's. Always 204, idempotent. |
-| `GET /api/v1/me` | bearer | Safe principal + role-profile summary; plus `activeAssignment` for student callers. Re-checks current status. |
-| `GET /api/v1/me/ride` | bearer · STUDENT | The caller's current effective transport context: profile, term, assignment, ordered route stops, pickup/drop stops, today's inbound + return trips with vehicle/driver, and `journeyStatus`. |
-| `GET /api/v1/me/ride/history` | bearer · STUDENT | Paged boarding/journey history. `?limit=&cursor=&from=&to=`. |
-| `GET /api/v1/me/trips` | bearer · STUDENT | **Alias** of `/me/ride/history` — same handler, same response. |
-| `GET /api/v1/me/notifications` | bearer · STUDENT | Paged notifications visible to the caller, with per-viewer `read` state. `?limit=&cursor=`. |
+| `POST /api/v1/auth/logout` | bearer | Optional `{refreshToken}` → revoke that family; absent → revoke all of the caller's. A supplied token owned by someone else is ignored. Always 204 for an authenticated caller. |
+| `GET /api/v1/me` | bearer | Safe principal + role-profile summary; plus `activeAssignment` only for an ACTIVE-enrollment Student with a current assignment. Re-checks current user status/role. |
+| `GET /api/v1/me/ride` | bearer · STUDENT · ACTIVE | The caller's current effective transport context: profile, term, assignment, ordered route stops, pickup/drop stops, today's inbound + return trips with vehicle/driver, `journeyStatus`, and `tracking:null`. |
+| `GET /api/v1/me/ride/history` | bearer · STUDENT · ACTIVE | Paged boarding/journey history. `?limit=&cursor=&from=&to=`. |
+| `GET /api/v1/me/trips` | bearer · STUDENT · ACTIVE | **Alias** of `/me/ride/history` — same handler, same response. |
+| `GET /api/v1/me/notifications` | bearer · STUDENT · ACTIVE | Paged notifications visible to the caller; `read` is derived from `NotificationRead`. No read-state write endpoint exists. `?limit=&cursor=`. |
+| `GET /api/v1/me/children` | bearer · PARENT | `{data:[…]}` of the caller's linked children only (via their own `GuardianProfile`), each `{studentId, fullName, relationship, isPrimary, canTrack, enrollmentStatus}`. Non-ACTIVE children stay listed with their status; no transport data. No admin bypass. |
 
 Paths follow `api-contract.md` (base `/api/v1`); `/health` is an unversioned infra probe.
 All non-2xx use the contract envelope `{error:{code,message,requestId,details?}}` and every
@@ -195,13 +303,13 @@ response carries `X-Request-Id`. List endpoints use the §1.5 cursor envelope
 > implementation to drift.
 
 > **`GET /me` narrowing (updated in Phase 5).** The contract's `/me` example also shows
-> `currentTripId` and `linkedStudents`. `activeAssignment` is now included — but **only**
-> for a caller whose linked role profile is a `StudentProfile`, and only as the four ids
-> the contract specifies (`id`, `routeId`, `pickupStopId`, `dropStopId`); the route, stop
-> and trip detail lives in `/me/ride`. When there is no current assignment the key is
-> **absent** rather than null, so the shape stays stable. `currentTripId` and
-> `linkedStudents` remain deferred (they belong to the Parent surface and to trip
-> selection that `/me/ride` already answers).
+> `currentTripId` and `linkedStudents`. `activeAssignment` is included only for a caller
+> whose linked role profile is a `StudentProfile` **and** whose `enrollmentStatus` is
+> `ACTIVE`, and only as the four ids the contract specifies (`id`, `routeId`,
+> `pickupStopId`, `dropStopId`); route, stop, and trip detail lives in `/me/ride`. When the
+> caller is ineligible or has no current assignment the key is **absent** rather than null.
+> `currentTripId` and `linkedStudents` remain deferred (they belong to the Parent surface
+> and to trip selection that `/me/ride` already answers).
 
 ---
 
@@ -214,6 +322,7 @@ response carries `X-Request-Id`. List endpoints use the §1.5 cursor envelope
 | No access token / invalid / expired / user no longer ACTIVE | **401** `UNAUTHENTICATED` |
 | Valid token, `primaryRole` ≠ `STUDENT` | **403** `FORBIDDEN` |
 | `STUDENT` role but no `StudentProfile` row | **403** `FORBIDDEN` — there is nothing to scope a query to |
+| `STUDENT` role with a profile whose `enrollmentStatus` ≠ `ACTIVE` | **403** `FORBIDDEN` on `/me/ride`, `/me/ride/history`, `/me/trips` and `/me/notifications`. The message does not name the status. `GET /me` still returns **200**, without `activeAssignment`, so the Student can read their own `enrollmentStatus`. |
 | Student with no current assignment | **200** with `term:null`, `assignment:null`, `trips:{inbound:null,return:null}`, `journeyStatus:null`. Nothing is fabricated. |
 | Assignment exists but outside its effective window / soft-deleted / not `ACTIVE` | Treated as **no current assignment** (the 200 empty state above) |
 | Assignment but no trips for today | **200**; `trips` entries are `null`, `journeyStatus` is `null` |
@@ -247,13 +356,38 @@ There is **no admin bypass** on these routes. The contract routes admin and pare
 to a student's data through separate `/admin/*` and `/me/children/{studentId}/ride`
 endpoints, which are out of scope here.
 
+**Enrollment eligibility.** Owning a `StudentProfile` is necessary but not sufficient:
+`requireStudentContext` also requires `enrollmentStatus = ACTIVE`, the only status
+`domain-model.md` §2.1 defines as "riding in the current term" — `APPROVED` is explicitly
+"seat granted, **not** yet riding", so `PENDING` and `APPROVED` are refused too. The rule is
+an allowlist of exactly one value, exported as `isTransportEligible(enrollmentStatus)`, which
+makes it fail **closed**: a value added to the `EnrollmentStatus` enum later is ineligible
+until it is deliberately reviewed there, rather than being silently treated as `ACTIVE`. The
+status is re-read from the caller's own profile row on every request — never taken from a token
+claim and never from request input. Because the check lives in the shared context resolver
+instead of in the handlers, no endpoint can forget it and the `/me/trips` alias cannot bypass
+it. `GET /me` calls the same predicate to decide whether to attach `activeAssignment`, so the
+identity endpoint and the transport endpoints cannot disagree; `/me` itself is deliberately
+**not** gated, since it is the only place a Student can read their own `enrollmentStatus`.
+
 Notification visibility is the AND of three gates — role (`audienceRole` is null or the
 caller's role), ownership (`studentId` is null or the caller's profile), and relevance (a
 personally-addressed notification passes; otherwise each transport ref must resolve to the
-route of the caller's active assignment). `realtime-contract.md` §6.6 phrases delivery as
-"audience match **or** authorized ref"; the narrower AND composition is used because
-over-exposure is a privacy defect while under-exposure is only a relevance one — the literal
-OR would leak a `audienceRole=PARENT` route alert to every rider on that route.
+caller's active assignment: route/trip refs to its route, and `vehicleId` to a vehicle serving
+that route on the current campus service date). Vehicle association is derived from today's
+`Trip.vehicleId` rows on the active route — `RideAssignment` carries no vehicle. With no
+active assignment, or no vehicle on today's trips, non-personal notifications must have all
+transport refs null. `realtime-contract.md` §6.6 mandates reusing this exact predicate; a
+looser "audience match **or** authorized ref" reading would leak an `audienceRole=PARENT`
+route alert to every rider on that route, so AND composition is canonical.
+
+**Known limitation:** vehicle relevance is today-scoped, so a vehicle-only notification
+about a vehicle that ran the route on an earlier service date is hidden once it no longer
+serves today's runs. The notification ref FKs are `onDelete: Restrict` (migration
+`20261207120000_notification_refs_restrict`): hard-deleting a referenced
+vehicle/route/trip/student is refused while a notification points at it, so a targeted
+notification can never silently become an untargeted broadcast — soft-delete the entity
+or remove its notifications first.
 
 ### Time handling
 
@@ -313,14 +447,22 @@ business endpoint composes:
   status/role, populating a typed `request.user`.
 - `requireRole(...roles)` — coarse role gate → 403.
 - `resolveCallerProfileIds`, `canAccessStudent`, `canAccessTripAsDriver`,
-  `assertCanAccessStudent` — resource-scope patterns (student→self, guardian→linked child
-  with `canTrack`, driver→assigned trip, admin→any). Sensitive existence is masked with
+  `assertCanAccessStudent` — resource-scope patterns (student→self, guardian→linked child,
+  driver→assigned trip, admin→any). Sensitive existence is masked with
   **404**, not 403. Staff passengers are never treated as students (ADR-022).
 
 In use today: `authenticate` + `requireRole(STUDENT)` guard all four Student routes, and
 `requireStudentContext` (`src/modules/student/student.service.ts`) supplies the resource
-scope. `canAccessStudent` / `assertCanAccessStudent` remain unexercised — they serve the
-Parent surface, which is not implemented yet.
+scope. The guardian foundation uses its own shared resolver
+(`src/modules/guardian/guardian.service.ts`): `requireGuardianContext` (identity from the
+caller's own `GuardianProfile` only), `requireGuardianshipLink` (link existence =
+guardianship, 404 masking), `requireChildTransportEligibility` (shared ACTIVE-only
+allowlist), and `requireChildTrackingPermission` (`canTrack` gates live tracking **only**,
+default `false`). `authenticate` + `requireRole(PARENT)` + that resolver guard
+`GET /me/children`; there is **no admin bypass** on Parent routes. The generic
+`canAccessStudent` / `assertCanAccessStudent` helpers (whose PARENT branch now also checks
+link existence, not `canTrack`) and `canAccessTripAsDriver` remain unexercised by any
+endpoint — the child-scoped Parent and Driver surfaces are not implemented yet.
 
 Frontend route guards are **never** the security boundary; every rule is enforced here.
 
@@ -329,12 +471,17 @@ Frontend route guards are **never** the security boundary; every rule is enforce
 ## HTTP security
 
 - **helmet** security headers on all responses.
-- **CORS** explicit allowlist (`credentials:true`); empty list ⇒ CORS disabled; `*` rejected
-  in production.
-- **Rate limiting**: a coarse global limiter (300/min, `/health` exempt) plus a strict
-  per-route limiter on login/refresh (`AUTH_RATE_LIMIT_*`), keyed by client IP, returning
-  the `RATE_LIMITED` envelope with `Retry-After`.
-- **Body limit** 1 MiB; **`trustProxy`** off by default (conservative behind-proxy posture).
+- **CORS** explicit allowlist of validated exact origins, **`credentials:false`** (bearer-token
+  auth, no cookies); empty list ⇒ CORS *and* preflight disabled; `*` and malformed origins
+  rejected in **every** environment; production additionally requires ≥1 origin. See
+  [Configuration](#configuration).
+- **Rate limiting**: a coarse global limiter (300/min, `/health` exempt) plus independent
+  per-route limiters on login and refresh (`AUTH_RATE_LIMIT_*`, default 10/5min), keyed by
+  client IP and returning the `RATE_LIMITED` envelope with `Retry-After`. These are IP limits,
+  **not account lockout**. CORS preflight short-circuits before the limiter.
+- **Body limit** 1 MiB; **`trustProxy`** is an explicit proxy-address allowlist, `false` by
+  default (forwarded headers ignored). `true` and hop counts are refused at startup, so a
+  client cannot choose its own rate-limit identity. See [Configuration](#configuration).
 - **Errors**: centralized handler maps `AppError`, Zod, Fastify, and Prisma (`P2xxx`) errors
   to stable codes; 5xx messages/stacks and SQL are never sent to clients (logged with the
   request id instead).
@@ -343,20 +490,46 @@ Frontend route guards are **never** the security boundary; every rule is enforce
 
 ## Testing
 
-`npm test` runs three files — **49 tests** in total — through `app.inject()` against a
-dedicated **`viafast_test`** database:
+`npm test` runs eight files — **154 tests in the last completed verification** — through
+`app.inject()` against a dedicated **`viafast_test`** database.
 
 - [`test/auth.test.ts`](./test/auth.test.ts) — the **14** Phase 4 auth scenarios.
-- [`test/student.test.ts`](./test/student.test.ts) — **16** Student API tests covering the
-  11 required Phase 5 scenarios.
+- [`test/student.test.ts`](./test/student.test.ts) — **17** Student API tests covering the
+  11 required Phase 5 scenarios plus the SEC-1 vehicle-scope notification regressions.
+- [`test/notification-refs.test.ts`](./test/notification-refs.test.ts) — **6** SEC-2 tests
+  proving the `Restrict` notification ref FKs refuse hard deletes of referenced entities.
+- [`test/guardian.test.ts`](./test/guardian.test.ts) — **12** guardian authorization tests:
+  linked/unlinked guardians, multiple children and guardians, the migrated `canTrack=false`
+  default, non-ACTIVE enrollment (listed but transport-blocked), tracking-only semantics,
+  404 existence masking, suspended accounts, revoked links, orphan PARENT accounts,
+  role gates with no admin bypass, and PII minimization.
 - [`test/dev-provisioning.test.ts`](./test/dev-provisioning.test.ts) — **19** tests for the
   synthetic development Student fixture.
+- [`test/enrollment-gate.test.ts`](./test/enrollment-gate.test.ts) — **21** tests for the
+  `enrollmentStatus` authorization gate (eligible access, refusal of every non-`ACTIVE`
+  status, no-leak assertions, alias bypass, server-side resolution, fail-closed predicate).
+- [`test/config.test.ts`](./test/config.test.ts) — **30** tests for the CORS allowlist and
+  the HS256 signing key. Pure tests call the exported `loadEnv(raw)` / `parseCorsOrigins` /
+  `buildCorsOptions` with **synthetic** environments and per-run `randomBytes` keys — never
+  the developer's real `.env`, never a real secret, never a database or network service.
+  Integration tests drive the real app to prove only listed origins are reflected and that
+  bearer authentication still works with an `Origin` header present.
+- [`test/proxy-trust.test.ts`](./test/proxy-trust.test.ts) — **35** tests for the proxy trust
+  boundary and rate-limit identity. Pure tests exercise `parseTrustedProxies` / `loadEnv`;
+  resolution tests build a throwaway app carrying a **test-only** route that returns
+  `req.ip` / `req.ips` (never part of the real API surface) so the exact identity can be
+  asserted; behaviour tests drive the real `/api/v1/auth/login` limiter. All addresses are
+  synthetic — RFC 5737 documentation ranges, RFC 3849, loopback and private ranges.
 
 - [`test/global-setup.ts`](./test/global-setup.ts) creates `viafast_test` (if absent) via the
   `postgres` maintenance DB and runs `prisma migrate deploy` against it. It **never**
   touches, resets, or drops `viafast_dev`.
 - [`vitest.config.ts`](./vitest.config.ts) derives the test `DATABASE_URL` from your `.env`
-  by swapping **only** the database name (no hard-coded credentials) and sets `NODE_ENV=test`.
+  by swapping **only** the database name (no hard-coded credentials), sets `NODE_ENV=test`,
+  and injects a deterministic public signing key plus a one-origin CORS allowlist
+  (`http://localhost:5173`) so the configuration tests are reproducible. That key is
+  committed and therefore explicitly refused as a *production* secret by `config/env.ts`.
+  Requests without an `Origin` header are unaffected by the allowlist.
 - **Safety net:** `config/env.ts` refuses to boot when `NODE_ENV=test` and the DB name does
   not contain `test`, so the suite cannot run against a non-test database.
 - Fixtures are synthetic, namespaced per run, and cleaned up in `afterAll` in FK-safe order
@@ -395,10 +568,70 @@ account already holds the fixture email; the stored hash is `$argon2id$…` and 
 the plaintext nor contained in it; login through the real `POST /auth/login` succeeds and
 a wrong password still yields the generic 401; the issued token reaches `/me`, `/me/ride`
 (today's trips, `tracking: null`, `journeyStatus: "BOARDED"`, no driver PII), `/me/trips`
-and its `/me/ride/history` alias (identical bodies), and `/me/notifications`; idempotency
-across three runs (no row added, `alreadyProvisioned` flips to `true`, password rotation
-takes effect); and no unrelated account, fee, installment, payment, location or ETA record
-is created or modified.
+and its `/me/ride/history` alias (identical bodies), and `/me/notifications`; the documented
+password source is the environment variable rather than an argument, and the test process
+asserts that variable is unset; idempotency across three runs (no row added,
+`alreadyProvisioned` flips to `true`, password rotation takes effect); and no unrelated
+account, fee, installment, payment, location or ETA record is created or modified.
+
+Enrollment-gate scenarios: the eligibility predicate as a pure function (every
+`EnrollmentStatus` value, plus invalid/unknown values failing closed, with the enum's
+membership asserted so a new value forces a review of the allowlist); an `ACTIVE` Student
+keeps full access to `/me/ride` (assignment, route, stops, vehicle plate, driver name,
+`journeyStatus`), `/me/ride/history` (including the still-open current-day trip), `/me/notifications`
+and `activeAssignment` on `GET /me`; `WITHDRAWN`, `SUSPENDED`, `APPROVED` and `PENDING`
+Students each receive the documented 403 `FORBIDDEN` envelope on all four transport endpoints,
+with the raw response text asserted to contain **no** route code or name, stop name, plate
+number, driver name/phone/licence, trip id, vehicle id, assignment id, notification title or
+the word `tracking`; the `/me/trips` alias and query variations cannot bypass the gate;
+client-supplied `studentId` is ignored in both directions (an ineligible caller naming an
+eligible student stays refused, and an eligible caller naming an ineligible student still
+receives only their own data); the status is re-read per request rather than trusted from the
+issued token (proved by flipping the database row while holding the same token); a
+profile-less STUDENT keeps the pre-existing "not linked to a student record" 403; PARENT and
+ADMIN callers are still refused by the role gate and `/me` is unchanged for them; `GET /me`
+stays reachable for ineligible Students while omitting `activeAssignment`; and refusing a
+request writes nothing — enrollment statuses, `updatedAt` and assignment rows are compared
+before and after.
+
+Configuration scenarios: a valid allowlist keeps its exact strings and order; `*` is refused
+in all three environments (bare, mixed into a list, and as a subdomain glob); twelve
+malformed origin forms are refused by both `parseCorsOrigins` and the full `loadEnv`;
+production requires ≥1 explicit origin whether the variable is empty or unset; a valid
+production configuration loads; development defaults to the documented loopback allowlist;
+an explicit `""` disables CORS even in development; test stays deterministic; no environment
+ever resolves to a permissive policy. For the signing key: production refuses a missing
+secret (and never substitutes a generated one), a 31-character secret, and the public test
+key; a valid production secret loads as non-ephemeral; the 32-character minimum holds in
+dev/test too; exactly 32 is accepted everywhere; a set-but-blank value is refused;
+whitespace is trimmed; the dev fallback is random per load, flagged ephemeral, and warns
+without printing the key; signing and verification share the same bytes; and the test-DB
+safety net still fires. Through the real app: a listed origin is reflected with no
+`Allow-Credentials`; seven unexpected origins (including a suffix trick, a different port,
+a different hostname spelling, a different scheme and `null`) get no grant; an `Origin`-less
+request is unaffected; an allowed preflight returns 204 with the configured methods, headers
+and `max-age`; an unlisted preflight gets no grant; an authenticated `/me` still returns 200
+with an `Origin` header (and no CORS grant from an unlisted one); and missing/invalid bearer
+tokens still produce the documented 401 `UNAUTHENTICATED`.
+
+Proxy-trust scenarios: `false`/unset/empty all mean no proxy trust; `true` (any spelling)
+and hop counts are refused; exact IPv4/IPv6, CIDR ranges and the three named ranges are
+accepted, with case normalisation; a comma-separated list keeps its exact strings and order;
+hostnames, wildcards, `/0`, out-of-range prefixes and netmask notation are refused by both
+`parseTrustedProxies` and `loadEnv`, in **every** environment; the validated allowlist is
+what Fastify receives; and the test-DB safety net still fires. Through the real app in
+direct mode: `req.ip` is the socket peer, `X-Real-IP` / `X-Client-IP` / `Forwarded` /
+`X-Forwarded` / `CF-Connecting-IP` are all ignored, rotating spoofed `X-Forwarded-For`
+values cannot escape the auth limit, two peers sending an identical forwarded value do not
+share a bucket, an exhausted bucket cannot be hijacked by naming it in a header, IPv6
+clients are bucketed per **/64**, `/health` is never throttled, and the 429 carries the
+`RATE_LIMITED` envelope with `Retry-After`. Behind a trusted proxy: the forwarded client is
+resolved, unrelated clients get distinct identities, a spoofed left-most entry loses to the
+right-most untrusted address, an untrusted peer cannot claim to be a trusted proxy, the
+limit applies per resolved client rather than per proxy socket, and a real login still
+returns 200 with a token pair. CIDR, `loopback`, multi-hop chains, a chain that stops at an
+untrusted hop, repeated forwarded headers, and a trusted proxy sending no forwarded header
+are each covered.
 
 ---
 
@@ -444,18 +677,18 @@ Implemented by [`src/dev/provision-dev-student.ts`](./src/dev/provision-dev-stud
 ### Configuring the password safely
 
 There is **no** default password anywhere in the repository, and the script accepts none as
-an argument (which would land in shell history). It reads exactly one variable:
-
-```bash
-# apps/api/.env  (gitignored — never commit this)
-VIAFAST_DEV_STUDENT_PASSWORD="your-local-only-password"   # 8..128 characters
-```
-
-or, for a single command:
+an argument (which would land in shell history). It reads exactly one variable. Prefer a
+one-command environment value:
 
 ```bash
 VIAFAST_DEV_STUDENT_PASSWORD='your-local-only-password' npm run provision:dev-student
 ```
+
+The CLI imports `dotenv/config`, so it can also read the variable from `apps/api/.env`
+(gitignored — never commit this). However, `vitest.config.ts` loads the same `.env`, and
+`test/dev-provisioning.test.ts` test 19 asserts that the variable is **undefined** during the
+suite. Remove or comment out that line before `npm test`; leaving it set makes the test fail
+even though provisioning itself supports it.
 
 Only the **Argon2id hash** produced by the same `hashPassword()` the API verifies against is
 persisted. Neither the plaintext nor the hash is printed, logged, or returned. Re-running
@@ -540,11 +773,15 @@ driver profile → term → student profile → user); `test/dev-provisioning.te
 that in its hooks.
 
 > **This is a development affordance, not a security change.** It closes ADR-026 follow-up
-> risk **6** ("no synthetic Student account can authenticate") and nothing else. The separate
-> gap where `StudentProfile.enrollmentStatus` is reported but **not** enforced by the Student
-> guards — ADR-026 follow-up risk **1** — is deliberately **not** addressed here and needs its
-> own change with its own tests. The fixture sets `enrollmentStatus: ACTIVE` only so it is a
-> normal, unremarkable rider rather than the thing that happens to exercise that gap.
+> risk **6** ("no synthetic Student account can authenticate") and nothing else. The fixture
+> sets `enrollmentStatus: ACTIVE` so it is a normal, unremarkable rider rather than something
+> that exercises an authorization edge case.
+>
+> The separate gap where `StudentProfile.enrollmentStatus` was reported but **not** enforced —
+> ADR-026 follow-up risk **1** — has since been closed by its own change: the enrollment
+> eligibility gate in `requireStudentContext` (see *Student API → Authorization*). This fixture
+> needed no update for that gate, because it already provisions an `ACTIVE` rider;
+> `npm run provision:dev-student` followed by `GET /me/ride` still returns today's ride.
 
 ---
 
@@ -562,11 +799,19 @@ Student fixture, which writes data rows only. The Student API is served entirely
 from the existing tables (`StudentProfile`, `Term`, `Route`, `RouteStop`, `RideAssignment`,
 `Trip`, `BoardingEvent`, `Vehicle`, `DriverProfile`, `Notification`, `NotificationRead`).
 No field or relationship was invented to make an endpoint easier, and no applied migration
-was edited.
+was edited. The later notification-integrity fix (SEC-2) added one **new, forward-only**
+migration — `20261207120000_notification_refs_restrict` — switching the four
+`Notification` ref FKs from `SET NULL` to `RESTRICT`; no applied migration was edited.
+The guardian authorization foundation added one more **new, forward-only** migration —
+`20261207140000_guardian_cantrack_default_false` — changing only the
+`StudentGuardian.can_track` column default from `true` to `false`. Both databases held
+**0 `StudentGuardian` rows** at migration time, so no existing permission was changed;
+the seed sets `canTrack` explicitly and never relied on the old default.
 
-**Migration status:** both migrations are applied and `prisma migrate status` reports
-*"Database schema is up to date!"* for `viafast_dev`; `viafast_test` is migrated by the test
-global-setup.
+**Migration status:** four migrations exist; all four are applied to `viafast_test`
+(by the test global-setup and explicit deploy). `viafast_dev` has the first three
+applied; `20261207140000_guardian_cantrack_default_false` is **pending** there until
+`npm run prisma:migrate:deploy` is run (non-destructive).
 
 > **Note on the dev database.** `viafast_dev` is migrated but ships **empty** —
 > `prisma/seed.ts` has never been run against it. The Student endpoints therefore return
@@ -580,7 +825,30 @@ global-setup.
 
 - **In-memory rate limiting** (single node). A multi-instance deployment needs a shared
   store (e.g. Redis) before this is effective horizontally.
-- **Per-IP** limiting only; account-level throttling/lockout (contract §10) is a follow-up.
+- **Per-IP** limiting only; account-level throttling/lockout is not implemented. Login and
+  refresh have independent route buckets; logout uses only the global limiter.
+- **Notification vehicle relevance is today-scoped.** A populated `Notification.vehicleId`
+  is authorized only against vehicles serving the caller's active route on the current
+  service date, so older vehicle-only alerts drop out of scope when the vehicle changes.
+  The ref FKs are `onDelete: Restrict`: hard-deleting a referenced vehicle/route/trip/
+  student is refused while a notification points at it (no broadcast conversion);
+  soft-delete the entity or remove its notifications first.
+- **Operational schema is not an operational service.** Billing, incidents, route changes,
+  boarding/status writes, Admin reports, assignment swaps, GPS ingestion, ETA/occupancy, and
+  retention jobs are not implemented. `AuditEvent` has no application writer.
+- **`LOCATION_RETENTION_DAYS` is inert.** It is documented in `.env.example` but not read by
+  `env.ts`; changing it does not enable retention or downsampling.
+- **Proxy trust is configuration, not enforcement.** The API cannot verify that a trusted
+  proxy overwrites client-supplied `X-Forwarded-For`, nor that clients cannot reach it
+  directly. Both are deployment responsibilities (see [Configuration](#configuration)).
+  With no proxy configured, every client behind one *does* share a single bucket — the
+  secure default over-limits rather than permitting spoofing.
+- **`uniquelocal` is broad.** It trusts all private ranges, so in a network where clients
+  also originate from private addresses it would over-trust. Prefer an exact proxy address
+  or a narrow CIDR; `loopback` is the right choice for a same-host proxy.
+- **A fixed allowlist does not follow a moving proxy.** If the proxy's address changes
+  (autoscaling, a new container IP), `TRUST_PROXY` must be updated and the process restarted;
+  until then its forwarded headers are ignored and clients collapse into one bucket again.
 - **Access tokens are not revocable** before expiry (stateless JWT); mitigation is the short
   15-min TTL plus per-request status re-check. A token denylist (`jti`) is a future option.
 - **Refresh transport** is a JSON body here; the `HttpOnly`/`Secure`/`SameSite` cookie path
@@ -589,6 +857,11 @@ global-setup.
   for production via `src/security/password.ts`.
 - No CSRF protection is needed for the current bearer-token/body model, but must be added if
   the cookie transport is adopted for browsers.
+- **CORS is a browser control, not an authorization boundary.** A non-browser client can send
+  any `Origin`, or none, and still reach every endpoint; the allowlist only decides what a
+  *browser* may read. Authentication plus the role and enrollment gates remain the real
+  boundary. Relatedly, an unset `ACCESS_TOKEN_SECRET` in dev/test produces an ephemeral key,
+  so issued tokens do not survive a restart — set a stable local key if that is inconvenient.
 
 ### Student API (Phase 5)
 
@@ -599,15 +872,22 @@ global-setup.
 - **`journeyStatus` and history `outcome` are derived**, not stored: both collapse a rider's
   append-only `BoardingEvent` rows to their latest event (domain-model §4.4). If events stop
   arriving, the derived value stops changing — there is no independent completion signal.
-- **Notification visibility is narrower than `realtime-contract.md` §6.6 read literally**
-  (AND of role + ownership + relevance rather than OR). See the reasoning in
-  `notificationVisibilityWhere`. If the OR reading is the intended contract, that is a
-  documented decision to revisit — but changing it would widen exposure, so it should not be
-  done casually.
+- **Notification visibility AND-composes role + ownership + route/trip/vehicle relevance.**
+  `realtime-contract.md` §6.6 requires realtime delivery to reuse this exact predicate; a
+  looser OR reading would widen exposure and must not be adopted casually. See the reasoning
+  in `notificationVisibilityWhere`.
 - **No notification read/write endpoint.** `read` is reported from `NotificationRead`, but
   nothing marks a notification read yet; there is no `POST /me/notifications/{id}/read`.
 - **History covers only trips with a boarding event.** A scheduled trip the rider never
   boarded and was never recorded on does not appear in `/me/ride/history`.
+- **Ineligible Students get no history either — an open contract question.** The same reason
+  makes `/me/ride/history` non-historical: a trip the rider boarded but has not alighted from
+  is still returned, with today's `plateNumber` and `pickupStopName`. So history is gated by the
+  same `enrollmentStatus = ACTIVE` rule rather than being left readable. No canonical document
+  grants a `WITHDRAWN` or `SUSPENDED` Student continued read access to *closed* trips, and a
+  date-based exemption invented here would still disclose the current day's vehicle and stop.
+  `api-contract.md` §2 records this as an open question: if that access is wanted, it needs an
+  explicit policy plus its own `serviceDate`/`outcome` filter — not a relaxation of the gate.
 - **No term filter** on history or notifications — `api-contract.md` defines only
   `limit`/`cursor`/`from`/`to`, so none was invented.
 - **`GET /me/ride` is poll-shaped**, issuing up to three queries per call (assignment, today's

@@ -56,7 +56,7 @@ class WelcomeScreen extends ConsumerWidget {
                 const SizedBox(height: AppSpacing.md),
                 const Center(
                   child: StatusIndicator(
-                    label: 'Dev build — no backend',
+                    label: 'Dev build',
                     icon: Icons.construction,
                     tone: StatusTone.warn,
                   ),

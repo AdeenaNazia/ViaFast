@@ -1,16 +1,16 @@
 # ViaFast — Real-Time Tracking Contract (WebSocket)
 
-Status: **Proposed contract** (design phase). No backend, no GPS hardware, and no WebSocket server exist yet.
-Goal: a **provider-independent** live-tracking channel that works identically whether positions come from today's simulator or tomorrow's (unselected) GPS hardware.
+Status: **Deferred target contract**. The authoritative REST/auth backend exists, but there is **no backend GPS ingestion, WebSocket server, ticket endpoint, replay buffer, or live-tracking projection**. Nothing in §§2–10 is currently exposed by `apps/api`.
+Goal: a **provider-independent** live-tracking channel that works identically whether positions come from a future server simulator or tomorrow's (unselected) GPS hardware.
 Companion docs: [`domain-model.md`](./domain-model.md), [`api-contract.md`](./api-contract.md), [`data-integrity-audit.md`](./data-integrity-audit.md), [`architecture-decisions.md`](./architecture-decisions.md).
 
-This contract deliberately mirrors the existing, uncommitted `src/tracking/` seam (`TrackingProvider`, `VehicleTracking`, `freshnessForAge`) so the retained React admin and the new Flutter clients can share one live-data vocabulary. **No GPS vendor is chosen and no mapping/location SDK is added in this phase** (ADR‑001, ADR‑014).
+This contract mirrors the committed React `src/tracking/` seam (`TrackingProvider`, `VehicleTracking`, `freshnessForAge`) so the retained React admin and future Flutter clients can share one live-data vocabulary. That seam is client-side today; the backend port described below still has to be implemented. **No GPS vendor is chosen and no mapping/location SDK is added** (ADR‑001, ADR‑014).
 
 ---
 
 ## 1. Design principles
 
-1. **Provider abstraction is server-side.** The backend defines a `TrackingProvider` port with one operation: *produce normalized fixes*. Implementations: `SimulatedTrackingProvider` (now) and a future `HardwareTrackingProvider` (vendor undecided). Clients never learn which is active. The wire schema below is the **only** thing clients see.
+1. **Provider abstraction is server-side (target).** The backend should define a `TrackingProvider` port with one operation: *produce normalized fixes*. Planned implementations are `SimulatedTrackingProvider` and a future `HardwareTrackingProvider` (vendor undecided). Neither exists in `apps/api` today; the React app's simulator does not feed this backend. Clients should never learn which backend provider is active beyond the informational `provider` field.
 2. **Server pushes normalized views, not raw device payloads.** Clients receive the `VehicleTrackingView` projection (domain-model §5.3), never vendor-specific telemetry.
 3. **Authorization is enforced per event, per connection.** A client only ever receives frames for vehicles/trips it may see (§5). Scoping is computed server-side from the authenticated principal — never from a client-supplied filter alone.
 4. **Freshness is derived, not trusted.** The server stamps each fix; staleness/offline is computed from age using fixed thresholds (§4).
@@ -18,7 +18,7 @@ This contract deliberately mirrors the existing, uncommitted `src/tracking/` sea
 
 ---
 
-## 2. Transport & connection lifecycle
+## 2. Transport & connection lifecycle **[DEFERRED]**
 
 - Protocol: **WebSocket** over TLS (`wss://`), subprotocol `viafast.v1`. Host from environment config (never hardcoded).
 - JSON text frames. One event object per frame (no batching except the initial snapshot).
@@ -36,7 +36,7 @@ This contract deliberately mirrors the existing, uncommitted `src/tracking/` sea
 
 ---
 
-## 3. Envelope
+## 3. Envelope **[DEFERRED]**
 
 Every server→client frame:
 
@@ -66,7 +66,7 @@ Client→server frames (subscriptions/acks):
 
 ---
 
-## 4. Freshness & staleness (authoritative thresholds)
+## 4. Freshness & staleness (target thresholds; not backend-implemented)
 
 Carried over verbatim from `src/tracking/geo.ts` so the simulator and future hardware behave identically:
 
@@ -83,17 +83,17 @@ Carried over verbatim from `src/tracking/geo.ts` so the simulator and future har
 
 ---
 
-## 5. Authorization & subscription scopes (who sees what)
+## 5. Authorization & subscription scopes (who sees what) **[DEFERRED]**
 
 Scope is computed from the principal at handshake; a client may only `subscribe` within it. Subscribing outside scope ⇒ `4003` close or an `error` frame.
 
 | Principal | Receivable channels | Scope rule |
 |---|---|---|
-| **STUDENT** | `trip` for the trip(s) serving their **active** `RideAssignment`'s route | Server derives `tripId` from the assignment; student cannot subscribe to an arbitrary trip |
-| **PARENT/GUARDIAN** | `trip` for trips serving **each linked child's** route (via `StudentGuardian.canTrack=true`) | Union over linked children; auto-updates when links change (`scope.changed`) |
+| **STUDENT** | `trip` for the trip(s) serving their currently effective `RideAssignment`'s route, **only while `StudentProfile.enrollmentStatus = ACTIVE`** | Server derives `tripId` from the authenticated Student's own profile; student cannot subscribe to an arbitrary trip |
+| **PARENT/GUARDIAN** | `trip` for trips serving **each linked child's** route (requires `StudentGuardian` link **and** `canTrack=true`) | Union over linked children; auto-updates when links change (`scope.changed`). Policy now decided (api-contract §2): tracking requires the link + `canTrack=true` + the child's `enrollmentStatus = ACTIVE` — the same ACTIVE-only allowlist as the Student REST gate, via the shared guardian resolver. Realtime implementation remains deferred and must reuse that resolver. |
 | **DRIVER** | `trip` **only** for the trip where `Trip.driverId == caller`; plus own `boarding`/`incident` acks | Strictly their assigned operational context; no fleet visibility |
 | **ADMIN** | `fleet` (all active trips), any `trip`, `incident`, `notification` | Fleet-wide, subject to `read:fleet` permission |
-| **STAFF** | `trip` for the trip serving their active staff ride (if any) | Like STUDENT |
+| **STAFF** | `trip` for the trip serving their active staff ride (if any) | Like STUDENT, using `StaffRideBooking`/staff assignment scope |
 
 - **Students/parents receive tracking only for authorized vehicles/trips.** A guardian linked to a child on Route 2 never sees Route 3 telemetry.
 - **Drivers are limited to their assigned trip** — never other buses, never fleet occupancy.
@@ -106,7 +106,7 @@ Scope is computed from the principal at handshake; a client may only `subscribe`
 
 ---
 
-## 6. Event catalogue
+## 6. Event catalogue **[DEFERRED]**
 
 ### 6.1 `vehicle.position` (telemetry — the GPS event)
 Emitted on each accepted fix (throttled to ≤ 1 Hz per vehicle; the simulator ticks per its interval). `data`:
@@ -158,15 +158,15 @@ Emitted on each accepted fix (throttled to ≤ 1 Hz per vehicle; the simulator t
   "computedAt": "2026-10-11T07:15:20Z"
 }
 ```
-- Emitted at most every ~15s per trip, or immediately on a material change (delay spike, status change). Per-rider ETAs (to *their* pickup/drop stop) are computed by passing `targetStopId`; a client needing a stop-specific ETA requests it via REST (`/me/ride`) or a `subscribe` with `targetStopId`.
+- Target emission is at most every ~15s per trip, or immediately on a material change (delay spike, status change). Per-rider ETAs (to *their* pickup/drop stop) should be computed by passing `targetStopId`. The current `GET /me/ride` does **not** return an ETA; any stop-specific REST ETA endpoint remains to be designed.
 
 ### 6.5 `trip.occupancy` and `boarding.updated`
 - `trip.occupancy`: `{ "tripId", "registeredCount": 27, "onboardCount": 12, "capacity": 30, "percent": 40 }`. **Computed**, emitted on change (boarding event) or every ~30s. Note the two distinct counts (domain-model §5) — `registeredCount` (bookings) must not be shown as "on board".
-- `boarding.updated`: `{ "tripId", "studentId", "event": "BOARDED", "stopId", "journeyStatusNow": "ON_BOARD", "occurredAt" }`. Scoped: the assigned DRIVER, ADMIN, and the **guardians/student of that rider only**. A guardian receives `boarding.updated` solely for their linked children. Drives the parent "boarded safely" alert (existing `handleUpdateStudentStatus` notification).
+- `boarding.updated`: `{ "tripId", "studentId", "event": "BOARDED", "stopId", "journeyStatusNow": "BOARDED", "occurredAt" }`. Scoped: the assigned DRIVER, ADMIN, and the **guardians/student of that rider only**. A guardian receives `boarding.updated` solely for their linked children. Drives the parent "boarded safely" alert (existing `handleUpdateStudentStatus` notification).
 
 ### 6.6 `incident.*` and `notification.created`
 - `incident.created` / `incident.updated`: `{ "incidentId", "tripId", "vehicleId", "type", "severity", "status", "message" }`. To ADMIN (all) and the assigned DRIVER (own trip). Not broadcast to students/parents directly; a guardian-facing message goes out as a `notification.created` if warranted.
-- `notification.created`: `{ "id", "type", "severity", "title", "body", "refs": { "tripId"?, "routeId"?, "studentId"? }, "createdAt" }`. Delivered to the resolved audience: broadcast `audienceRole` matches, **or** structured `refs` the recipient is authorized for (e.g. a `studentId` ref reaches that student and their guardians). Read state is per-user (REST `/me/notifications/{id}/read`), not on the frame.
+- `notification.created` (target): `{ "id", "type", "severity", "title", "body", "refs": { "tripId"?, "routeId"?, "vehicleId"?, "studentId"? }, "createdAt" }`. Delivery must use the **same visibility predicate as REST**, not a looser independent rule. Current REST requires audience match **AND** ownership **AND** route/trip/vehicle relevance; vehicle-scoped authorization is implemented (a populated `vehicleId` must serve the caller's active route on today's trips). Do not implement the earlier draft's audience-OR-ref behavior. Read state is per-user; the REST read-state write endpoints are also deferred.
 
 ### 6.7 `scope.changed`
 `data`: `{ "reason": "GUARDIAN_LINK_REMOVED" | "TRIP_ENDED" | "ASSIGNMENT_CHANGED", "added": ["trip:..."], "removed": ["trip:..."] }`. Tells the client its authorized channel set changed; the client must drop removed streams. Keeps long-lived sockets honest as data changes.
@@ -180,7 +180,7 @@ Immediately after a successful `subscribe` (or reconnect), the server sends one 
 
 ---
 
-## 7. Reconnection & missed-event recovery
+## 7. Reconnection & missed-event recovery **[DEFERRED]**
 
 ### 7.1 Gap detection
 - The client tracks the highest `connSeq` received. Frames are strictly increasing per connection.
@@ -203,30 +203,32 @@ Immediately after a successful `subscribe` (or reconnect), the server sends one 
 
 ---
 
-## 8. Provider abstraction (server-side) — no vendor lock-in
+## 8. Provider abstraction (server-side target) — no vendor lock-in
+
+The following interface is a **design sketch**, not an existing backend file. It mirrors the React `src/tracking/types.ts` port:
 
 ```
-interface TrackingProvider {          // port (mirrors src/tracking/types.ts)
+interface TrackingProvider {
   readonly kind: string;              // "SIMULATED" | "<vendor>"
   start(sink: (fix: NormalizedFix) => void): void;
   stop(): void;
 }
 ```
-- `NormalizedFix` = the fields of `vehicle.position.data` (§6.1). Both the simulator and any future hardware adapter emit **exactly this shape**; the WS layer, authorization, persistence (`LocationUpdate`), and ETA engine are provider-agnostic.
-- Selecting the provider is a **server config** choice (env), invisible to clients beyond the informational `provider` string.
-- **This phase does not select hardware, add a mapping SDK, or add a location package.** The abstraction exists so that when a device is chosen, only a new `TrackingProvider` implementation is written — no client or schema change (ADR‑001, ADR‑014).
+- `NormalizedFix` should match the fields of `vehicle.position.data` (§6.1). A future simulator/hardware adapter would emit exactly this shape; the WS layer, authorization, persistence (`LocationUpdate`), and ETA service should remain provider-agnostic.
+- Selecting the provider should be a **server config** choice, invisible to clients beyond the informational `provider` string. No such backend configuration or adapter exists today.
+- **No hardware, mapping SDK, location package, backend simulator, or ingestion service is implemented.** The React client simulator remains separate and must not be described as a backend live feed.
 
 ---
 
 ## 9. Simulation vs production (explicit)
 
-- Today the only provider is `SIMULATED`, reproducing the existing in-app movement loop (`App.tsx` advances `currentStopIndex`/`currentLat`/`currentLng` toward the next stop). It emits the same frames real hardware will.
-- **Nothing here implies a live GPS feed exists.** The client must display the dev/simulated nature where appropriate (the Flutter welcome screen already shows a "Dev build — no backend" indicator). When real hardware lands, the same frames flow with `provider` set accordingly and no client change.
-- Freshness thresholds (§4) are the same in both modes, so STALE/OFFLINE behaviour is exercised by the simulator (it can intentionally age fixes) before hardware exists.
+- The only simulation today is the React client-side movement loop (`App.tsx` advances `currentStopIndex`/`currentLat`/`currentLng` toward the next stop). It does not write `LocationUpdate`, call this API, or emit WebSocket frames.
+- The backend REST/auth surface is real and persisted, but **no live GPS/WebSocket feed exists**. Client previews must distinguish "connected to REST" from "simulated tracking"; an old "no backend" label must not be used to describe the API as a whole.
+- The freshness thresholds in §4 exist in React utilities and should be reused by the future backend projection. No backend STALE/OFFLINE behavior is implemented yet.
 
 ---
 
-## 10. Sequence / timing summary
+## 10. Sequence / timing summary **[DEFERRED target flow]**
 
 ```mermaid
 sequenceDiagram
@@ -250,4 +252,4 @@ sequenceDiagram
     W-->>C: replay buffer OR snapshot(resync:true)
 ```
 
-See [`domain-model.md`](./domain-model.md) §5 for the persisted telemetry/ETA entities and [`api-contract.md`](./api-contract.md) §7–8 for the REST writes that trigger `trip.status` / `boarding.updated`.
+See [`domain-model.md`](./domain-model.md) §5 for the persisted telemetry/ETA entities. The future REST writes that would trigger `trip.status` / `boarding.updated` are specified in [`api-contract.md`](./api-contract.md) §§7–8 but are **not implemented**.

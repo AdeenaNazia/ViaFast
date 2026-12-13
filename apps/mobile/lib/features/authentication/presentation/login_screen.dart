@@ -9,8 +9,9 @@ import '../../../core/widgets/app_text_field.dart';
 import '../../../core/widgets/responsive.dart';
 import '../application/login_controller.dart';
 
-/// Simulated sign-in. Validates input, shows loading and error states, and —
-/// because no backend exists yet — hands off to the development role preview.
+/// Real sign-in against `POST /auth/login`. Validates input, shows loading and
+/// error states, and on success the session-guarded router takes the student
+/// to their dashboard.
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
 
@@ -34,7 +35,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
         .read(loginControllerProvider.notifier)
         .submit(_identifierController.text, _passwordController.text);
     if (!mounted) return;
-    if (success) context.go('/preview');
+    if (success) context.go('/student/home');
   }
 
   @override
@@ -90,7 +91,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                 onPressed: state.isLoading ? null : _submit,
               ),
               const SizedBox(height: AppSpacing.lg),
-              const _DevNotice(),
+              const _BackendNotice(),
             ],
           ),
         ),
@@ -131,8 +132,8 @@ class _ErrorBanner extends StatelessWidget {
   }
 }
 
-class _DevNotice extends StatelessWidget {
-  const _DevNotice();
+class _BackendNotice extends StatelessWidget {
+  const _BackendNotice();
 
   @override
   Widget build(BuildContext context) {
@@ -154,8 +155,9 @@ class _DevNotice extends StatelessWidget {
           const SizedBox(width: AppSpacing.sm),
           Expanded(
             child: Text(
-              'No backend is connected yet. Sign-in is simulated for the '
-              'development preview and does not verify or store credentials.',
+              'Sign in with your university transport account. Credentials are '
+              'verified by the ViaFast server; this build supports student '
+              'accounts.',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
               ),
